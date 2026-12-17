@@ -1,0 +1,103 @@
+package com.example.weaknetlimiter
+
+import android.app.Activity
+import android.content.Intent
+import android.content.pm.ApplicationInfo
+import android.net.VpnService
+import android.os.Bundle
+import android.provider.Settings
+import android.text.InputType
+import android.view.Gravity
+import android.view.View
+import android.widget.*
+import androidx.core.content.ContextCompat
+
+class MainActivity : Activity() {
+    private lateinit var rateEdit: EditText
+    private lateinit var rateSeek: SeekBar
+    private lateinit var appSpinner: Spinner
+    private var apps = listOf<AppChoice>()
+
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        buildUi()
+    }
+
+    private fun buildUi() {
+        val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(32, 28, 32, 24) }
+        val title = TextView(this).apply { text = "弱網限速器"; textSize = 26f; setTextColor(0xff111827.toInt()) }
+        val subtitle = TextView(this).apply { text = "本機 VPN｜不經外部伺服器｜1 KB/s = 1024 Bytes/s"; textSize = 13f }
+        root.addView(title); root.addView(subtitle)
+
+        rateEdit = EditText(this).apply {
+            hint = "限速 (1–1000 KB/s)"; inputType = InputType.TYPE_CLASS_NUMBER
+            setText("128"); setSelectAllOnFocus(true)
+        }
+        root.addView(rateEdit, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 26 })
+        rateSeek = SeekBar(this).apply { max = 999; progress = 127 }
+        rateSeek.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(s: SeekBar?, p: Int, fromUser: Boolean) { if (fromUser) rateEdit.setText((p + 1).toString()) }
+            override fun onStartTrackingTouch(s: SeekBar?) {}
+            override fun onStopTrackingTouch(s: SeekBar?) {}
+        })
+        root.addView(rateSeek)
+
+        root.addView(TextView(this).apply { text = "只限速指定 App（可選）"; textSize = 16f }, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 20 })
+        appSpinner = Spinner(this)
+        apps = loadApps()
+        appSpinner.adapter = ArrayAdapter(this, android.R.layout.simple_spinner_dropdown_item, apps.map { it.label })
+        root.addView(appSpinner)
+
+        val status = TextView(this).apply { text = "狀態：未啟動"; textSize = 15f }
+        root.addView(status, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 20 })
+        val start = Button(this).apply { text = "啟動本機限速" }
+        val stop = Button(this).apply { text = "停止並恢復正常"; isEnabled = false }
+        root.addView(start); root.addView(stop)
+        val hint = TextView(this).apply {
+            text = "提示：Android 會顯示 VPN 連線確認。懸浮球可在遊戲中套用、瞬斷或恢復。"
+            textSize = 12f
+        }
+        root.addView(hint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 14 })
+        setContentView(ScrollView(this).apply { addView(root) })
+
+        start.setOnClickListener {
+            val rate = rateEdit.text.toString().toIntOrNull()
+            if (rate == null || rate !in 1..1000) { rateEdit.error = "請輸入 1 到 1000 的整數 KB/s"; return@setOnClickListener }
+            if (!Settings.canDrawOverlays(this)) {
+                startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
+                Toast.makeText(this, "請允許懸浮視窗後再按一次啟動", Toast.LENGTH_LONG).show(); return@setOnClickListener
+            }
+            val prepare = VpnService.prepare(this)
+            if (prepare != null) { startActivityForResult(prepare, VPN_REQUEST); return@setOnClickListener }
+            startVpn(rate, apps[appSpinner.selectedItemPosition].packageName)
+            status.text = "狀態：已啟動（${rate} KB/s）"; start.isEnabled = false; stop.isEnabled = true
+        }
+        stop.setOnClickListener { stopService(Intent(this, WeakNetworkVpnService::class.java)); status.text = "狀態：未啟動"; start.isEnabled = true; stop.isEnabled = false }
+    }
+
+    private fun startVpn(rate: Int, selectedPackage: String?) {
+        val i = Intent(this, WeakNetworkVpnService::class.java).apply {
+            putExtra(WeakNetworkVpnService.EXTRA_RATE_KBPS, rate)
+            putExtra(WeakNetworkVpnService.EXTRA_PACKAGE, selectedPackage)
+        }
+        ContextCompat.startForegroundService(this, i)
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == VPN_REQUEST && resultCode == RESULT_OK) {
+            val rate = rateEdit.text.toString().toIntOrNull()
+            if (rate != null && rate in 1..1000) startVpn(rate, apps[appSpinner.selectedItemPosition].packageName)
+        }
+    }
+
+    private fun loadApps(): List<AppChoice> = buildList {
+        add(AppChoice("全部 App", null))
+        packageManager.getInstalledApplications(0).asSequence()
+            .filter { it.flags and ApplicationInfo.FLAG_SYSTEM == 0 }
+            .sortedBy { packageManager.getApplicationLabel(it).toString().lowercase() }
+            .forEach { add(AppChoice(packageManager.getApplicationLabel(it).toString() + "\n" + it.packageName, it.packageName)) }
+    }
+    data class AppChoice(val label: String, val packageName: String?)
+    companion object { private const val VPN_REQUEST = 9001 }
+}
