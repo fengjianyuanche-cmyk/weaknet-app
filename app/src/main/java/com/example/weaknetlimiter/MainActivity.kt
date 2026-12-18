@@ -3,7 +3,9 @@ package com.example.weaknetlimiter
 import android.app.Activity
 import android.content.Intent
 import android.content.pm.ApplicationInfo
+import android.content.pm.PackageManager
 import android.net.VpnService
+import android.os.Build
 import android.os.Bundle
 import android.provider.Settings
 import android.text.InputType
@@ -20,6 +22,11 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
+            requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
+        }
         buildUi()
     }
 
@@ -67,20 +74,28 @@ class MainActivity : Activity() {
                 startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, android.net.Uri.parse("package:$packageName")))
                 Toast.makeText(this, "請允許懸浮視窗後再按一次啟動", Toast.LENGTH_LONG).show(); return@setOnClickListener
             }
-            val prepare = VpnService.prepare(this)
-            if (prepare != null) { startActivityForResult(prepare, VPN_REQUEST); return@setOnClickListener }
-            startVpn(rate, apps[appSpinner.selectedItemPosition].packageName)
-            status.text = "狀態：已啟動（${rate} KB/s）"; start.isEnabled = false; stop.isEnabled = true
+            try {
+                val prepare = VpnService.prepare(this)
+                if (prepare != null) { startActivityForResult(prepare, VPN_REQUEST); return@setOnClickListener }
+                startVpn(rate, apps[appSpinner.selectedItemPosition].packageName)
+                status.text = "狀態：啟動中（${rate} KB/s）"; start.isEnabled = false; stop.isEnabled = true
+            } catch (error: Throwable) {
+                Toast.makeText(this, "VPN 啟動失敗：${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
+            }
         }
         stop.setOnClickListener { stopService(Intent(this, WeakNetworkVpnService::class.java)); status.text = "狀態：未啟動"; start.isEnabled = true; stop.isEnabled = false }
     }
 
     private fun startVpn(rate: Int, selectedPackage: String?) {
-        val i = Intent(this, WeakNetworkVpnService::class.java).apply {
-            putExtra(WeakNetworkVpnService.EXTRA_RATE_KBPS, rate)
-            putExtra(WeakNetworkVpnService.EXTRA_PACKAGE, selectedPackage)
+        try {
+            val i = Intent(this, WeakNetworkVpnService::class.java).apply {
+                putExtra(WeakNetworkVpnService.EXTRA_RATE_KBPS, rate)
+                putExtra(WeakNetworkVpnService.EXTRA_PACKAGE, selectedPackage)
+            }
+            ContextCompat.startForegroundService(this, i)
+        } catch (error: Throwable) {
+            Toast.makeText(this, "VPN 啟動失敗：${error.message ?: error.javaClass.simpleName}", Toast.LENGTH_LONG).show()
         }
-        ContextCompat.startForegroundService(this, i)
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -99,5 +114,8 @@ class MainActivity : Activity() {
             .forEach { add(AppChoice(packageManager.getApplicationLabel(it).toString() + "\n" + it.packageName, it.packageName)) }
     }
     data class AppChoice(val label: String, val packageName: String?)
-    companion object { private const val VPN_REQUEST = 9001 }
+    companion object {
+        private const val VPN_REQUEST = 9001
+        private const val NOTIFICATION_REQUEST = 9002
+    }
 }

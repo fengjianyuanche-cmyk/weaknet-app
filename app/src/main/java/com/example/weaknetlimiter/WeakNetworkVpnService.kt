@@ -3,10 +3,12 @@ package com.example.weaknetlimiter
 import android.app.*
 import android.content.Intent
 import android.net.VpnService
+import android.content.pm.ServiceInfo
 import android.os.ParcelFileDescriptor
 import android.os.IBinder
 import hev.htproxy.TProxyService
 import java.io.File
+import java.lang.Exception
 import java.util.concurrent.atomic.AtomicBoolean
 
 class WeakNetworkVpnService : VpnService() {
@@ -27,50 +29,87 @@ class WeakNetworkVpnService : VpnService() {
     private var selectedPackage: String? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        configuredRate = intent?.getIntExtra(EXTRA_RATE_KBPS, configuredRate) ?: configuredRate
-        selectedPackage = intent?.getStringExtra(EXTRA_PACKAGE)
-        if (configuredRate !in 1..1000) { stopSelf(); return START_NOT_STICKY }
-        startForeground(NOTIFICATION_ID, notification())
-        if (!running.getAndSet(true)) startEngine()
-        return START_STICKY
+        try {
+            configuredRate = intent?.getIntExtra(EXTRA_RATE_KBPS, configuredRate) ?: configuredRate
+            selectedPackage = intent?.getStringExtra(EXTRA_PACKAGE)?.trim()?.takeIf { it.isNotEmpty() }
+            if (configuredRate !in 1..1000) throw IllegalArgumentException("限速值必須介於 1 到 1000 KB/s")
+            startForegroundSafely()
+            if (!running.getAndSet(true)) startEngine()
+            return START_STICKY
+        } catch (error: Throwable) {
+            reportStartupError(error)
+            running.set(false)
+            stopForeground(STOP_FOREGROUND_REMOVE)
+            stopSelf()
+            return START_NOT_STICKY
+        }
     }
 
     private fun startEngine() {
-        bucket = TokenBucket(configuredRate * 1024L)
-        val builder = Builder().setSession("WeakNetLimiter").setMtu(1500)
-            .addAddress("10.7.0.2", 32).addAddress("fd00:7::2", 128)
-            .addRoute("0.0.0.0", 0).addRoute("::", 0)
-        selectedPackage?.let { runCatching { builder.addAllowedApplication(it) } }
-        tun = builder.establish()
-        if (tun == null) { stopSelf(); return }
-        proxy = LocalSocks5Proxy(
-            protect = { socket -> protect(socket) },
-            protectDatagram = { datagram -> protect(datagram) },
-            bucket = bucket
-        ).also { it.start() }
-        configFile = File(filesDir, "hev-socks5.yml").also { file ->
-            file.writeText("""
-                tunnel:
-                  mtu: 1500
-                  ipv4: 10.7.0.2
-                  ipv6: 'fd00:7::2'
-                  icmp: 'off'
-                socks5:
-                  address: 127.0.0.1
-                  port: ${proxy!!.port}
-                  udp: 'udp'
-                misc:
-                  log-level: error
-            """.trimIndent())
+        try {
+            bucket = TokenBucket(configuredRate * 1024L)
+            val builder = Builder().setSession("WeakNetLimiter").setMtu(1500)
+                .addAddress("10.7.0.2", 32).addAddress("fd00:7::2", 128)
+                .addRoute("0.0.0.0", 0).addRoute("::", 0)
+            val selected = selectedPackage?.trim()
+            if (!selected.isNullOrEmpty()) {
+                builder.addAllowedApplication(selected)
+            } else {
+                builder.addDisallowedApplication(packageName)
+            }
+            tun = builder.establish() ?: throw IllegalStateException("VPN TUN 建立失敗（裝置可能拒絕連線權限）")
+            proxy = LocalSocks5Proxy(
+                protect = { socket -> protect(socket) },
+                protectDatagram = { datagram -> protect(datagram) },
+                bucket = bucket
+            ).also { it.start() }
+            configFile = File(filesDir, "hev-socks5.yml").also { file ->
+                file.writeText("""
+                    tunnel:
+                      mtu: 1500
+                      ipv4: 10.7.0.2
+                      ipv6: 'fd00:7::2'
+                      icmp: 'off'
+                    socks5:
+                      address: 127.0.0.1
+                      port: ${proxy!!.port}
+                      udp: 'udp'
+                    misc:
+                      log-level: error
+                """.trimIndent())
+            }
+            val nativeError = TProxyService.loadError
+            if (nativeError != null) throw IllegalStateException("無法載入 HevSocks5Tunnel：${nativeError.message}", nativeError)
+            if (!TProxyService.TProxyStartService(configFile!!.absolutePath, tun!!.fd)) {
+                throw IllegalStateException("HevSocks5Tunnel 啟動失敗；請檢查設定檔與原生庫")
+            }
+            control = FloatingControl(this, object : FloatingControl.Callbacks {
+                override fun apply() { dropAll = false; bucket.blocked = false; bucket.setRate(configuredRate * 1024L) }
+                override fun block() { dropAll = true; bucket.blocked = true; bucket.wake() }
+                override fun normal() { stopSelf() }
+            }).also { it.show() }
+        } catch (error: Throwable) {
+            reportStartupError(error)
+            running.set(false)
+            stopSelf()
         }
-        if (!TProxyService.TProxyStartService(configFile!!.absolutePath, tun!!.fd)) {
-            stopSelf(); return
+    }
+
+    private fun startForegroundSafely() {
+        val notification = notification()
+        if (android.os.Build.VERSION.SDK_INT >= 34) {
+            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE)
+        } else {
+            startForeground(NOTIFICATION_ID, notification)
         }
-        control = FloatingControl(this, object : FloatingControl.Callbacks {
-            override fun apply() { dropAll = false; bucket.blocked = false; bucket.setRate(configuredRate * 1024L) }
-            override fun block() { dropAll = true; bucket.blocked = true; bucket.wake() }
-            override fun normal() { stopSelf() }
-        }).also { it.show() }
+    }
+
+    private fun reportStartupError(error: Throwable) {
+        val message = error.message?.takeIf { it.isNotBlank() } ?: error.javaClass.simpleName
+        android.os.Handler(mainLooper).post {
+            android.widget.Toast.makeText(applicationContext, "VPN 啟動失敗：$message", android.widget.Toast.LENGTH_LONG).show()
+        }
+        android.util.Log.e("WeakNetworkVpnService", "VPN startup failed", error)
     }
 
     override fun onDestroy() {
@@ -84,7 +123,18 @@ class WeakNetworkVpnService : VpnService() {
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
 
     private fun notification(): Notification {
-        if (android.os.Build.VERSION.SDK_INT >= 26) getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel(CHANNEL, "弱網限速", NotificationManager.IMPORTANCE_LOW))
-        return Notification.Builder(this, CHANNEL).setContentTitle("弱網限速器").setContentText("${configuredRate} KB/s｜懸浮球控制中").setSmallIcon(android.R.drawable.ic_dialog_info).build()
+        if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            val channel = NotificationChannel(CHANNEL, "弱網限速", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "弱網限速 VPN 前景服務"
+                setShowBadge(false)
+            }
+            getSystemService(NotificationManager::class.java).createNotificationChannel(channel)
+        }
+        val builder = if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+            Notification.Builder(this, CHANNEL)
+        } else {
+            Notification.Builder(this)
+        }
+        return builder.setContentTitle("弱網限速器").setContentText("${configuredRate} KB/s｜懸浮球控制中").setSmallIcon(android.R.drawable.ic_dialog_info).setOngoing(true).build()
     }
 }
