@@ -70,6 +70,7 @@ class WeakNetworkVpnService : VpnService() {
             configFile = File(filesDir, "hev-socks5.yml").also { file ->
                 file.writeText("""
                     tunnel:
+                      name: tun0
                       mtu: 1500
                       ipv4: 10.7.0.2
                       ipv6: 'fd00:7::2'
@@ -84,9 +85,24 @@ class WeakNetworkVpnService : VpnService() {
             }
             val nativeError = TProxyService.loadError
             if (nativeError != null) throw IllegalStateException("無法載入 HevSocks5Tunnel：${nativeError.message}", nativeError)
-            if (!TProxyService.TProxyStartService(configFile!!.absolutePath, tun!!.fd)) {
-                throw IllegalStateException("HevSocks5Tunnel 啟動失敗；請檢查設定檔與原生庫")
-            }
+            val tunFd = tun!!.fd
+            if (tunFd < 0) throw IllegalStateException("VPN TUN descriptor 無效")
+            val configPath = configFile!!.absolutePath
+            Thread({
+                try {
+                    if (!TProxyService.TProxyStartService(configPath, tunFd)) {
+                        throw IllegalStateException("HevSocks5Tunnel 啟動失敗；請檢查設定檔與原生庫")
+                    }
+                } catch (error: Throwable) {
+                    Handler(mainLooper).post {
+                        reportStartupError(error)
+                        running.set(false)
+                        cleanupStartupResources()
+                        stopForeground(STOP_FOREGROUND_REMOVE)
+                        stopSelf()
+                    }
+                }
+            }, "hev-socks5-start").start()
             control = FloatingControl(this, object : FloatingControl.Callbacks {
                 override fun apply() { dropAll = false; bucket.blocked = false; bucket.setRate(configuredRate * 1024L) }
                 override fun block() { dropAll = true; bucket.blocked = true; bucket.wake() }

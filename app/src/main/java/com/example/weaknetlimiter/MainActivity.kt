@@ -13,6 +13,12 @@ import android.view.Gravity
 import android.view.View
 import android.widget.*
 import androidx.core.content.ContextCompat
+import java.io.File
+import java.io.PrintWriter
+import java.io.StringWriter
+import java.text.SimpleDateFormat
+import java.util.Date
+import java.util.Locale
 
 class MainActivity : Activity() {
     private lateinit var rateEdit: EditText
@@ -22,12 +28,52 @@ class MainActivity : Activity() {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        installCrashHandler()
+        showCrashReportIfPresent()
         if (Build.VERSION.SDK_INT >= 33 &&
             checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
         ) {
             requestPermissions(arrayOf(android.Manifest.permission.POST_NOTIFICATIONS), NOTIFICATION_REQUEST)
         }
         buildUi()
+    }
+
+    private fun installCrashHandler() {
+        if (crashHandlerInstalled) return
+        previousCrashHandler = Thread.getDefaultUncaughtExceptionHandler()
+        val context = applicationContext
+        crashHandler = Thread.UncaughtExceptionHandler { thread, error ->
+            try {
+                val stackTrace = StringWriter().also { PrintWriter(it).use { writer -> error.printStackTrace(writer) } }.toString()
+                val timestamp = SimpleDateFormat("yyyy-MM-dd'T'HH:mm:ss.SSSZ", Locale.US).format(Date())
+                val report = buildString {
+                    append("timestamp=").append(timestamp).append('\n')
+                    append("thread=").append(thread.name).append('\n')
+                    append("process=").append(android.os.Process.myPid()).append('\n')
+                    append(stackTrace)
+                }
+                File(context.filesDir, CRASH_REPORT_FILE).writeText(report)
+            } catch (_: Throwable) {
+            } finally {
+                if (previousCrashHandler !== crashHandler) {
+                    previousCrashHandler?.uncaughtException(thread, error)
+                }
+            }
+        }
+        Thread.setDefaultUncaughtExceptionHandler(crashHandler)
+        crashHandlerInstalled = true
+    }
+
+    private fun showCrashReportIfPresent() {
+        val reportFile = File(filesDir, CRASH_REPORT_FILE)
+        if (!reportFile.isFile) return
+        val report = runCatching { reportFile.readText() }.getOrNull()?.takeIf { it.isNotBlank() } ?: return
+        android.app.AlertDialog.Builder(this)
+            .setTitle("上次程式異常")
+            .setMessage(report)
+            .setPositiveButton("確定") { dialog, _ -> dialog.dismiss() }
+            .setOnDismissListener { reportFile.delete() }
+            .show()
     }
 
     private fun buildUi() {
@@ -117,5 +163,9 @@ class MainActivity : Activity() {
     companion object {
         private const val VPN_REQUEST = 9001
         private const val NOTIFICATION_REQUEST = 9002
+        private const val CRASH_REPORT_FILE = "uncaught-exception.txt"
+        private var crashHandlerInstalled = false
+        private var previousCrashHandler: Thread.UncaughtExceptionHandler? = null
+        private var crashHandler: Thread.UncaughtExceptionHandler? = null
     }
 }
