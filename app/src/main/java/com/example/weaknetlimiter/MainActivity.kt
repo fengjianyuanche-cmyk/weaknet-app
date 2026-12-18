@@ -24,6 +24,15 @@ class MainActivity : Activity() {
     private lateinit var rateEdit: EditText
     private lateinit var rateSeek: SeekBar
     private lateinit var appSpinner: Spinner
+    private lateinit var statsView: TextView
+    private val statsHandler = android.os.Handler(android.os.Looper.getMainLooper())
+    private val statsUpdater = object : Runnable {
+        override fun run() {
+            val (requests, bytes) = LocalSocks5Proxy.stats()
+            statsView.text = "已攔截請求數：$requests  ｜  轉發位元組數：$bytes"
+            statsHandler.postDelayed(this, 1000)
+        }
+    }
     private var apps = listOf<AppChoice>()
 
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -111,7 +120,13 @@ class MainActivity : Activity() {
             textSize = 12f
         }
         root.addView(hint, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 14 })
+        statsView = TextView(this).apply {
+            text = "已攔截請求數：0  ｜  轉發位元組數：0"
+            textSize = 13f
+        }
+        root.addView(statsView, LinearLayout.LayoutParams(-1, -2).apply { topMargin = 18 })
         setContentView(ScrollView(this).apply { addView(root) })
+        statsHandler.post(statsUpdater)
 
         start.setOnClickListener {
             val rate = rateEdit.text.toString().toIntOrNull()
@@ -130,6 +145,11 @@ class MainActivity : Activity() {
             }
         }
         stop.setOnClickListener { stopService(Intent(this, WeakNetworkVpnService::class.java)); status.text = "狀態：未啟動"; start.isEnabled = true; stop.isEnabled = false }
+    }
+
+    override fun onDestroy() {
+        statsHandler.removeCallbacks(statsUpdater)
+        super.onDestroy()
     }
 
     private fun startVpn(rate: Int, selectedPackage: String?) {
