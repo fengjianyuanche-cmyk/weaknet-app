@@ -21,6 +21,7 @@ class LocalSocks5Proxy(
             val listener = ServerSocket()
             listener.reuseAddress = true
             listener.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32)
+            listener.soTimeout = 1000
             if (listener.localPort <= 0) {
                 listener.close()
                 throw IOException("本機 SOCKS5 代理未取得有效連接埠")
@@ -30,9 +31,21 @@ class LocalSocks5Proxy(
             pool.execute {
                 while (running) {
                     try {
-                        pool.execute { handle(listener.accept()) }
-                    } catch (_: Exception) {
-                        if (running) continue
+                        val client = listener.accept()
+                        pool.execute {
+                            try {
+                                handle(client)
+                            } catch (_: Throwable) {
+                                try { client.close() } catch (_: Exception) {}
+                            }
+                        }
+                    } catch (_: SocketTimeoutException) {
+                        continue
+                    } catch (_: SocketException) {
+                        if (!running) break
+                        continue
+                    } catch (_: IOException) {
+                        if (!running) break
                     }
                 }
             }
@@ -41,34 +54,43 @@ class LocalSocks5Proxy(
     fun stop() { running = false; try { server?.close() } catch (_: Exception) {}; pool.shutdownNow() }
 
     private fun handle(s: Socket) {
-        s.use { socket ->
-            socket.soTimeout = 15000
-            val input = socket.getInputStream(); val out = socket.getOutputStream()
-            if (input.read() != 5) return
-            val n = input.read(); if (n <= 0) return
-            readExactly(input, n); out.write(byteArrayOf(5, 0)); out.flush()
-            if (input.read() != 5) return
-            val cmd = input.read(); input.read(); val atyp = input.read()
-            val host = when (atyp) {
-                1 -> InetAddress.getByAddress(readExactly(input, 4)).hostAddress
-                3 -> { val l = input.read(); String(readExactly(input, l), Charsets.UTF_8) }
-                4 -> InetAddress.getByAddress(readExactly(input, 16)).hostAddress
-                else -> return
+        try {
+            s.use { socket ->
+                socket.soTimeout = 15000
+                val input = socket.getInputStream(); val out = socket.getOutputStream()
+                if (input.read() != 5) return
+                val n = input.read(); if (n <= 0) return
+                readExactly(input, n); out.write(byteArrayOf(5, 0)); out.flush()
+                if (input.read() != 5) return
+                val cmd = input.read(); input.read(); val atyp = input.read()
+                val host = when (atyp) {
+                    1 -> InetAddress.getByAddress(readExactly(input, 4)).hostAddress
+                    3 -> { val l = input.read(); String(readExactly(input, l), Charsets.UTF_8) }
+                    4 -> InetAddress.getByAddress(readExactly(input, 16)).hostAddress
+                    else -> return
+                }
+                val port = (input.read() shl 8) or input.read()
+                if (cmd == 1) {
+                    val upstream = Socket()
+                    try {
+                        if (!protect(upstream)) throw IOException("無法保護對外 TCP Socket")
+                        upstream.connect(InetSocketAddress(host, port), 10000)
+                        out.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
+                        socket.soTimeout = 0; upstream.soTimeout = 0
+                        relay(socket, upstream)
+                    } catch (_: Exception) {
+                        try { out.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0)) } catch (_: Exception) {}
+                    } finally {
+                        try { upstream.close() } catch (_: Exception) {}
+                    }
+                } else if (cmd == 3) {
+                    handleUdp(socket, out)
+                }
             }
-            val port = (input.read() shl 8) or input.read()
-            if (cmd == 1) {
-                val upstream = Socket()
-                try {
-                    if (!protect(upstream)) throw IOException("無法保護對外 TCP Socket")
-                    upstream.connect(InetSocketAddress(host, port), 10000)
-                    out.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
-                    socket.soTimeout = 0; upstream.soTimeout = 0
-                    relay(socket, upstream)
-                } catch (_: Exception) { try { out.write(byteArrayOf(5, 5, 0, 1, 0, 0, 0, 0, 0, 0)) } catch (_: Exception) {} }
-                finally { try { upstream.close() } catch (_: Exception) {} }
-            } else if (cmd == 3) {
-                handleUdp(socket, out)
-            }
+        } catch (_: IOException) {
+        } catch (_: Exception) {
+        } finally {
+            try { s.close() } catch (_: Exception) {}
         }
     }
 
@@ -102,7 +124,15 @@ class LocalSocks5Proxy(
                     val head = byteArrayOf(0, 0, 0, if (addressBytes.size == 16) 4 else 1) + addressBytes + byteArrayOf((reply.port ushr 8).toByte(), reply.port.toByte())
                     val payload = head + reply.data.copyOfRange(reply.offset, reply.offset + reply.length)
                     client?.let { relay.send(DatagramPacket(payload, payload.size, it)) }
-                } catch (_: SocketTimeoutException) {}
+                } catch (_: SocketTimeoutException) {
+                    continue
+                } catch (_: SocketException) {
+                    if (!running) break
+                    continue
+                } catch (_: IOException) {
+                    if (!running) break
+                    continue
+                }
             }
         } finally { relay.close() }
     }
@@ -117,13 +147,21 @@ class LocalSocks5Proxy(
         val f1 = pool.submit { copy(a.getInputStream(), b.getOutputStream()) }
         val f2 = pool.submit { copy(b.getInputStream(), a.getOutputStream()) }
         try { f1.get(); f2.get() } catch (_: Exception) {}
+        finally {
+            try { a.close() } catch (_: Exception) {}
+            try { b.close() } catch (_: Exception) {}
+        }
     }
     private fun copy(input: InputStream, output: OutputStream) {
         val buf = ByteArray(512)
-        while (running) {
-            val n = input.read(buf); if (n < 0) break; if (n == 0) continue
-            bucket.awaitPermit(n); if (bucket.blocked) continue
-            output.write(buf, 0, n); output.flush()
+        try {
+            while (running) {
+                val n = input.read(buf); if (n < 0) break; if (n == 0) continue
+                bucket.awaitPermit(n); if (bucket.blocked) continue
+                output.write(buf, 0, n); output.flush()
+            }
+        } catch (_: IOException) {
+        } catch (_: Exception) {
         }
     }
 }
