@@ -59,6 +59,7 @@ class WeakNetworkVpnService : VpnService() {
             val builder = Builder().setSession("WeakNetLimiter").setMtu(1500)
                 .addAddress("10.7.0.2", 32).addAddress("fd00:7::2", 128)
                 .addRoute("0.0.0.0", 0).addRoute("::", 0)
+                .addDnsServer("198.18.0.2")
             val selected = selectedPackage?.trim()
             if (!selected.isNullOrEmpty()) {
                 builder.addAllowedApplication(selected)
@@ -80,6 +81,12 @@ class WeakNetworkVpnService : VpnService() {
                       address: 127.0.0.1
                       port: $proxyPort
                       udp: 'udp'
+                    mapdns:
+                      address: 198.18.0.2
+                      port: 53
+                      network: 100.64.0.0
+                      netmask: 255.192.0.0
+                      cache-size: 10000
                     misc:
                       log-level: error
                 """.trimIndent())
