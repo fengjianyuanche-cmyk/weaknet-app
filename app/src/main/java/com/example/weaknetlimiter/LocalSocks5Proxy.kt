@@ -16,8 +16,27 @@ class LocalSocks5Proxy(
     val port: Int get() = server?.localPort ?: 0
 
     fun start() {
-        server = ServerSocket(0, 32, InetAddress.getByName("127.0.0.1")); running = true
-        pool.execute { while (running) try { pool.execute { handle(server!!.accept()) } } catch (_: Exception) {} }
+        synchronized(this) {
+            if (running) return
+            val listener = ServerSocket()
+            listener.reuseAddress = true
+            listener.bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 32)
+            if (listener.localPort <= 0) {
+                listener.close()
+                throw IOException("本機 SOCKS5 代理未取得有效連接埠")
+            }
+            server = listener
+            running = true
+            pool.execute {
+                while (running) {
+                    try {
+                        pool.execute { handle(listener.accept()) }
+                    } catch (_: Exception) {
+                        if (running) continue
+                    }
+                }
+            }
+        }
     }
     fun stop() { running = false; try { server?.close() } catch (_: Exception) {}; pool.shutdownNow() }
 

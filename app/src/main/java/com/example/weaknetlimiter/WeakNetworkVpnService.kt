@@ -65,6 +65,8 @@ class WeakNetworkVpnService : VpnService() {
                 builder.addDisallowedApplication(packageName)
             }
             tun = builder.establish() ?: throw IllegalStateException("VPN TUN 建立失敗（裝置可能拒絕連線權限）")
+            val proxyPort = proxy!!.port
+            if (proxyPort <= 0) throw IllegalStateException("本機 SOCKS5 代理連接埠無效")
             configFile = File(filesDir, "hev-socks5.yml").also { file ->
                 file.writeText("""
                     tunnel:
@@ -74,7 +76,7 @@ class WeakNetworkVpnService : VpnService() {
                       icmp: 'off'
                     socks5:
                       address: 127.0.0.1
-                      port: ${proxy!!.port}
+                      port: $proxyPort
                       udp: 'udp'
                     misc:
                       log-level: error
