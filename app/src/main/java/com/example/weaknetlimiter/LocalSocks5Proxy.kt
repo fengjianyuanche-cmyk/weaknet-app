@@ -40,7 +40,8 @@ class LocalSocks5Proxy(
             if (cmd == 1) {
                 val upstream = Socket()
                 try {
-                    protect(upstream); upstream.connect(InetSocketAddress(host, port), 10000)
+                    if (!protect(upstream)) throw IOException("無法保護對外 TCP Socket")
+                    upstream.connect(InetSocketAddress(host, port), 10000)
                     out.write(byteArrayOf(5, 0, 0, 1, 0, 0, 0, 0, 0, 0)); out.flush()
                     socket.soTimeout = 0; upstream.soTimeout = 0
                     relay(socket, upstream)
@@ -55,7 +56,7 @@ class LocalSocks5Proxy(
     private fun handleUdp(control: Socket, out: OutputStream) {
         val relay = DatagramSocket(0)
         try {
-            protectDatagram(relay)
+            if (!protectDatagram(relay)) throw IOException("無法保護對外 UDP Socket")
             out.write(byteArrayOf(5, 0, 0, 1, 127, 0, 0, 1, (relay.localPort ushr 8).toByte(), relay.localPort.toByte())); out.flush()
             relay.soTimeout = 1000
             val buf = ByteArray(65535); var client: SocketAddress? = null

@@ -39,6 +39,7 @@ class WeakNetworkVpnService : VpnService() {
         } catch (error: Throwable) {
             reportStartupError(error)
             running.set(false)
+            cleanupStartupResources()
             stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
             return START_NOT_STICKY
@@ -48,6 +49,12 @@ class WeakNetworkVpnService : VpnService() {
     private fun startEngine() {
         try {
             bucket = TokenBucket(configuredRate * 1024L)
+            proxy = LocalSocks5Proxy(
+                protect = { socket -> protect(socket) },
+                protectDatagram = { datagram -> protect(datagram) },
+                bucket = bucket
+            ).also { it.start() }
+
             val builder = Builder().setSession("WeakNetLimiter").setMtu(1500)
                 .addAddress("10.7.0.2", 32).addAddress("fd00:7::2", 128)
                 .addRoute("0.0.0.0", 0).addRoute("::", 0)
@@ -58,11 +65,6 @@ class WeakNetworkVpnService : VpnService() {
                 builder.addDisallowedApplication(packageName)
             }
             tun = builder.establish() ?: throw IllegalStateException("VPN TUN 建立失敗（裝置可能拒絕連線權限）")
-            proxy = LocalSocks5Proxy(
-                protect = { socket -> protect(socket) },
-                protectDatagram = { datagram -> protect(datagram) },
-                bucket = bucket
-            ).also { it.start() }
             configFile = File(filesDir, "hev-socks5.yml").also { file ->
                 file.writeText("""
                     tunnel:
@@ -91,8 +93,22 @@ class WeakNetworkVpnService : VpnService() {
         } catch (error: Throwable) {
             reportStartupError(error)
             running.set(false)
+            cleanupStartupResources()
+            stopForeground(STOP_FOREGROUND_REMOVE)
             stopSelf()
         }
+    }
+
+    private fun cleanupStartupResources() {
+        control?.remove()
+        control = null
+        try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
+        proxy?.stop()
+        proxy = null
+        try { tun?.close() } catch (_: Exception) {}
+        tun = null
+        configFile?.delete()
+        configFile = null
     }
 
     private fun startForegroundSafely() {
@@ -113,11 +129,8 @@ class WeakNetworkVpnService : VpnService() {
     }
 
     override fun onDestroy() {
-        running.set(false); control?.remove(); control = null
-        try { TProxyService.TProxyStopService() } catch (_: Throwable) {}
-        proxy?.stop(); proxy = null
-        try { tun?.close() } catch (_: Exception) {}
-        configFile?.delete(); configFile = null
+        running.set(false)
+        cleanupStartupResources()
         super.onDestroy()
     }
     override fun onBind(intent: Intent?): IBinder? = super.onBind(intent)
